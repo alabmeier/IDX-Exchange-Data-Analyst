@@ -1,5 +1,6 @@
 import operator
 import os
+
 import pandas as pd
 
 pd.set_option("display.width", 200)
@@ -12,19 +13,36 @@ pd.set_option("display.float_format", "{:,.2f}".format)
 LISTINGS_FILE = "listings_features.csv"
 SOLD_FILE = "sold_features.csv"
 
-IQR_FIELDS = ["ClosePrice", "LivingArea", "DaysOnMarket", "PricePerSqFt", "PriceRatio"]
+# Every field here gets an outlier flag column and a before/after comparison...
+IQR_FIELDS = ["ClosePrice", "LivingArea", "DaysOnMarket", "PricePerSqFt", "PriceRatio",
+              "Close_to_Original_List_Ratio"]
+# ...but only these decide which rows are left out of the filtered dataset
 FILTER_FIELDS = ["ClosePrice", "LivingArea", "DaysOnMarket"]
 
 IQR_MULT = 1.5       # standard IQR fence
 EXTREME_MULT = 3.0   # "extreme" fence, for the second tier
+
+# Price ratios outside this range are treated as data errors (e.g. an OriginalListPrice
+# typed as $5 produces a ratio of 100,000%). A home that closes at under half or over
+# 150% of its list price is not a normal sale. Widen the range if you disagree.
+RATIO_COLS = ["Close_to_Original_List_Ratio", "PriceRatio"]
+RATIO_MIN = 0.5
+RATIO_MAX = 1.5
 
 # Tier 1 business rules: a value matching one of these is always invalid
 BUSINESS_RULES = [
     ("ClosePrice", "<=", 0),
     ("LivingArea", "<=", 0),
     ("DaysOnMarket", "<", 0),
-]
+    ("ListPrice", "<=", 0),
+    ("OriginalListPrice", "<=", 0),
+] + [(c, "<", RATIO_MIN) for c in RATIO_COLS] + [(c, ">", RATIO_MAX) for c in RATIO_COLS]
 OPS = {"<=": operator.le, "<": operator.lt, ">=": operator.ge, ">": operator.gt}
+
+# Valid California ZIP codes: 5 digits between these values (90001 to 96162)
+ZIP_MIN = 90001
+ZIP_MAX = 96162
+DROP_INVALID_ZIP = False   # True = also leave rows with an invalid ZIP out of the filtered dataset
 
 COUNTY_COL = "CountyOrParish"
 TOP_COUNTIES = 10
@@ -40,12 +58,16 @@ def flag_outliers(df):
 
     # ---- Tier 1: business rules ----
     invalid = pd.Series(False, index=df.index)
+    ratio_rule = pd.Series(False, index=df.index)
     for col, op, threshold in BUSINESS_RULES:
         if col in df.columns:
             bad = OPS[op](pd.to_numeric(df[col], errors="coerce"), threshold)
             print(f"  Business rule {col} {op} {threshold}: {int(bad.sum()):,} rows")
             invalid |= bad
+            if col in RATIO_COLS:
+                ratio_rule |= bad
     df["invalid_value_flag"] = invalid
+    df["ratio_rule_flag"] = ratio_rule      # rows with an impossible price ratio
 
     # ---- Tier 2: IQR flags ----
     fence_rows = []
@@ -90,6 +112,33 @@ def flag_outliers(df):
     df["extreme_outlier_flag"] = any_extreme
     df["any_outlier_flag"] = invalid | any_iqr
     return df, pd.DataFrame(fence_rows)
+
+
+def add_zip5(df, name, reports_folder):
+    """Zip5 holds only valid California ZIP codes (anything else is blank); invalid ones are flagged."""
+    if "PostalCode" not in df.columns:
+        print("  PostalCode not found: ZIP check skipped")
+        df["Zip5"] = None
+        df["invalid_zip_flag"] = False
+        return df
+
+    raw = df["PostalCode"].astype(str).str.strip()
+    raw = raw.where(df["PostalCode"].notna() & (raw != ""))          # blanks stay blank
+
+    # 5 digits, optionally followed by +4 (95123-4567) or a stray ".0" (95123.0)
+    zip5 = raw.str.extract(r"^(\d{5})(?:[-\s]?\d{4})?(?:\.0)?$", expand=False)
+    in_range = pd.to_numeric(zip5, errors="coerce").between(ZIP_MIN, ZIP_MAX)
+    df["Zip5"] = zip5.where(in_range)
+    df["invalid_zip_flag"] = raw.notna() & df["Zip5"].isna()
+
+    print(f"  ZIP codes valid: {int(df['Zip5'].notna().sum()):,} | missing: {int(raw.isna().sum()):,} "
+          f"| invalid: {int(df['invalid_zip_flag'].sum()):,}")
+    bad_values = raw[df["invalid_zip_flag"]].value_counts().head(25).rename_axis("PostalCode").reset_index(name="rows")
+    if len(bad_values):
+        print("  Most common invalid ZIP values:")
+        print(bad_values.to_string(index=False))
+    bad_values.to_csv(os.path.join(reports_folder, f"{name.lower()}_invalid_zip_values.csv"), index=False)
+    return df
 
 
 def compare(before, after):
@@ -142,15 +191,15 @@ def written_comparison(name, before, after, table):
 
 
 # =============================================================================
-# 1. RUN
+# RUN
 # =============================================================================
 folder_path = input("Enter the path to the folder containing the CSV files: ")
 reports_folder = os.path.join(folder_path, "outlier_reports")
 os.makedirs(reports_folder, exist_ok=True)
 
 data = {
-    "Listings": pd.read_csv(os.path.join(folder_path, LISTINGS_FILE), low_memory=False),
-    "Sold": pd.read_csv(os.path.join(folder_path, SOLD_FILE), low_memory=False),
+    "Listings": pd.read_csv(os.path.join(folder_path, LISTINGS_FILE), low_memory=False, dtype={"PostalCode": str}),
+    "Sold": pd.read_csv(os.path.join(folder_path, SOLD_FILE), low_memory=False, dtype={"PostalCode": str}),
 }
 
 report_lines = ["WEEK 7 OUTLIER FILTERING - WRITTEN COMPARISON", ""]
@@ -169,6 +218,23 @@ for name, df in data.items():
     print(f"Rows with extreme_outlier_flag: {int(flagged['extreme_outlier_flag'].sum()):,}")
     print(f"Rows with any_outlier_flag:     {int(flagged['any_outlier_flag'].sum()):,} "
           f"({flagged['any_outlier_flag'].mean() * 100:.1f}%)")
+
+    # Audit the impossible price ratios (these caused spikes like a 16,000% month)
+    ratio_cols = [c for c in RATIO_COLS if c in flagged.columns]
+    ratio_rows = flagged[flagged["ratio_rule_flag"]]
+    print(f"\nRows failing the price ratio rule ({RATIO_MIN:.0%} to {RATIO_MAX:.0%}): {len(ratio_rows):,}")
+    if len(ratio_rows) and ratio_cols:
+        show = [c for c in ["ListingKey", "CloseDate", "ClosePrice", "ListPrice", "OriginalListPrice"] + ratio_cols
+                if c in ratio_rows.columns]
+        ratio_rows = ratio_rows[show].sort_values(ratio_cols[0], ascending=False)
+        print(ratio_rows.head(10).to_string(index=False))
+        ratio_rows.to_csv(os.path.join(reports_folder, f"{name.lower()}_ratio_rule_rows.csv"), index=False)
+
+    # ZIP check: Zip5 only ever contains valid California ZIP codes
+    print("\nZIP code check:")
+    flagged = add_zip5(flagged, name, reports_folder)
+    if DROP_INVALID_ZIP:
+        flagged["any_outlier_flag"] = flagged["any_outlier_flag"] | flagged["invalid_zip_flag"]
 
     # 2. Separate filtered analysis dataset (the full flagged dataset is kept as is)
     filtered = flagged[~flagged["any_outlier_flag"]]
@@ -202,11 +268,19 @@ for name, df in data.items():
           f"{name.lower()}_filtered.csv ({len(filtered):,} rows)")
 
 # =============================================================================
-# 2. WRITTEN COMPARISON
+# WRITTEN COMPARISON
 # =============================================================================
 report_lines += [
     "Why flag instead of delete: luxury and distressed sales are real transactions that some "
     "analyses need, so every record stays in the flagged dataset.",
+    "",
+    f"Price ratio rule: ClosePrice / OriginalListPrice and ClosePrice / ListPrice outside "
+    f"{RATIO_MIN:.0%}-{RATIO_MAX:.0%} are treated as data errors and excluded from the filtered dataset. "
+    f"Rows excluded are listed in *_ratio_rule_rows.csv.",
+    "",
+    f"ZIP codes: Zip5 keeps only 5-digit California ZIP codes ({ZIP_MIN}-{ZIP_MAX}); other values are blank "
+    f"and flagged in invalid_zip_flag. Invalid ZIPs {'are' if DROP_INVALID_ZIP else 'are not'} excluded from the "
+    f"filtered dataset.",
     "",
     "Note: the IQR fences are calculated across the whole dataset, not per county. Expensive "
     "counties will have more sales above the ClosePrice upper fence than cheaper ones, so check "
